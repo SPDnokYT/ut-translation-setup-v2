@@ -41,8 +41,8 @@ func (s *PckExplorerService) RunInstallation() {
 }
 
 func (s *PckExplorerService) startInstallProcess() {
-	targetPckPath, isDemo, makeBackup := s.state.GetState()
-	wails.LogInfo(s.ctx, fmt.Sprintf("Параметры установки - Путь: %s, Демо: %t, Резервная копия: %t", targetPckPath, isDemo, makeBackup))
+	targetPckPath, isDemo, makeBackup, enableDebug := s.state.GetState()
+	wails.LogInfo(s.ctx, fmt.Sprintf("Параметры установки - Путь: %s, Демо: %t, Резервная копия: %t, Отладка: %t", targetPckPath, isDemo, makeBackup, enableDebug))
 
 	gameDir := filepath.Dir(targetPckPath)
 	modifiedPckPath := filepath.Join(gameDir, "ModifiedPCK.pck")
@@ -63,7 +63,7 @@ func (s *PckExplorerService) startInstallProcess() {
 
 	wails.EventsEmit(s.ctx, "install_step", "Извлечение инструментов для патча...")
 	wails.LogInfo(s.ctx, "Начало извлечения бинарного файла pckExplorerBinZip...")
-	if err := s.unzipFromMemory(pckExplorerBinZip, tempDir, "unzip_bin_progress"); err != nil {
+	if err := s.unzipFromMemory(pckExplorerBinZip, tempDir, "", ""); err != nil {
 		s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении инструментов: %w", err))
 		return
 	}
@@ -77,18 +77,37 @@ func (s *PckExplorerService) startInstallProcess() {
 	}
 
 	wails.EventsEmit(s.ctx, "install_step", "Подготовка файлов перевода...")
-	wails.LogInfo(s.ctx, "Начало извлечения файлов перевода (translationFilesZip)...")
-	if err := s.unzipFromMemory(translationFilesZip, tempDir, "unzip_trans_progress"); err != nil {
-		s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении файлов перевода: %w", err))
-		return
+	translationFilesPath := filepath.Join(tempDir, "patch")
+
+	if isDemo {
+		wails.LogInfo(s.ctx, "Режим демо: извлечение главы 1 из полного перевода...")
+		if err := s.unzipFromMemory(translationFilesZip, translationFilesPath, "full/assets/story/1/", "full/"); err != nil {
+			s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении диалогов главы 1: %w", err))
+			return
+		}
+
+		wails.LogInfo(s.ctx, "Режим демо: извлечение файлов демо-версии...")
+		if err := s.unzipFromMemory(translationFilesZip, translationFilesPath, "demo/", "demo/"); err != nil {
+			s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении файлов демо-версии: %w", err))
+			return
+		}
+	} else {
+		wails.LogInfo(s.ctx, "Полный режим: извлечение файлов перевода...")
+		if err := s.unzipFromMemory(translationFilesZip, translationFilesPath, "full/", "full/"); err != nil {
+			s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении файлов перевода: %w", err))
+			return
+		}
 	}
 
-	translationFolder := "full"
-	if isDemo {
-		translationFolder = "demo"
+	if enableDebug {
+		wails.LogInfo(s.ctx, "Режим отладки включен: извлечение файлов отладки...")
+		if err := s.unzipFromMemory(translationFilesZip, translationFilesPath, "debug/", "debug/"); err != nil {
+			s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при извлечении файлов отладки: %w", err))
+			return
+		}
 	}
-	translationFilesPath := filepath.Join(tempDir, translationFolder)
-	wails.LogInfo(s.ctx, fmt.Sprintf("Выбранный режим перевода: %s (Путь: %s)", translationFolder, translationFilesPath))
+
+	wails.LogInfo(s.ctx, fmt.Sprintf("Файлы перевода готовы в: %s", translationFilesPath))
 
 	wails.EventsEmit(s.ctx, "install_step", "Установка перевода (это может занять несколько минут)...")
 
@@ -108,7 +127,7 @@ func (s *PckExplorerService) startInstallProcess() {
 
 	wails.LogInfo(s.ctx, "Процесс установки патча запущен. Ожидание завершения...")
 	go s.streamLogs(stdout, "install_log")
-	go s.streamLogs(stderr, "install_error")
+	go s.streamLogs(stderr, "install_log")
 
 	if err := cmd.Wait(); err != nil {
 		s.failAndLog(modifiedPckPath, fmt.Errorf("ошибка при выполнении патчера: %w", err))
@@ -145,34 +164,53 @@ func (s *PckExplorerService) startInstallProcess() {
 	wails.EventsEmit(s.ctx, "install_success", "Успешно!")
 }
 
-func (s *PckExplorerService) unzipFromMemory(data []byte, dest, eventName string) error {
-	wails.LogInfo(s.ctx, fmt.Sprintf("Распаковка %d байт в %s...", len(data), dest))
+func (s *PckExplorerService) unzipFromMemory(data []byte, dest, filterPrefix, stripPrefix string) error {
+	wails.LogInfo(s.ctx, fmt.Sprintf("Распаковка %d байт в %s (фильтр: %q)...", len(data), dest, filterPrefix))
 	reader, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return err
 	}
 
-	total := len(reader.File)
-	for i, f := range reader.File {
-		progress := int(float64(i+1) / float64(total) * 100)
-		wails.EventsEmit(s.ctx, eventName, progress)
+	createdDirs := make(map[string]bool)
+	extracted := 0
 
+	for _, f := range reader.File {
 		normalizedName := strings.ReplaceAll(f.Name, "\\", "/")
-		fpath := filepath.Join(dest, normalizedName)
+
+		if filterPrefix != "" && !strings.HasPrefix(normalizedName, filterPrefix) {
+			continue
+		}
+
+		if stripPrefix != "" {
+			normalizedName = strings.TrimPrefix(normalizedName, stripPrefix)
+		}
+
+		if normalizedName == "" {
+			continue
+		}
+
+		fpath := filepath.Join(dest, filepath.FromSlash(normalizedName))
 
 		isDir := f.FileInfo().IsDir() || strings.HasSuffix(normalizedName, "/")
 
 		if isDir {
-			if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
-				wails.LogError(s.ctx, fmt.Sprintf("Ошибка при создании структуры каталогов для %s: %v", fpath, err))
-				return err
+			if !createdDirs[fpath] {
+				if err := os.MkdirAll(fpath, os.ModePerm); err != nil {
+					wails.LogError(s.ctx, fmt.Sprintf("Ошибка при создании структуры каталогов для %s: %v", fpath, err))
+					return err
+				}
+				createdDirs[fpath] = true
 			}
 			continue
 		}
 
-		if err := os.MkdirAll(filepath.Dir(fpath), os.ModePerm); err != nil {
-			wails.LogError(s.ctx, fmt.Sprintf("Ошибка при создании родительского каталога для файла %s: %v", fpath, err))
-			return err
+		parentDir := filepath.Dir(fpath)
+		if !createdDirs[parentDir] {
+			if err := os.MkdirAll(parentDir, os.ModePerm); err != nil {
+				wails.LogError(s.ctx, fmt.Sprintf("Ошибка при создании родительского каталога для файла %s: %v", fpath, err))
+				return err
+			}
+			createdDirs[parentDir] = true
 		}
 
 		outFile, err := os.OpenFile(fpath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.Mode())
@@ -196,9 +234,11 @@ func (s *PckExplorerService) unzipFromMemory(data []byte, dest, eventName string
 			wails.LogError(s.ctx, fmt.Sprintf("Ошибка при копировании извлеченных данных в %s: %v", fpath, err))
 			return err
 		}
+
+		extracted++
 	}
 
-	wails.LogInfo(s.ctx, fmt.Sprintf("Распаковка %d файлов завершена.", total))
+	wails.LogInfo(s.ctx, fmt.Sprintf("Распаковка %d файлов завершена.", extracted))
 	return nil
 }
 
@@ -223,29 +263,18 @@ func (s *PckExplorerService) streamLogs(pipe io.ReadCloser, eventName string) {
 	scanner := bufio.NewScanner(pipe)
 
 	var lastLine string
-	hasNewContent := false
+	var lastEmit time.Time
 
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-
-	go func() {
-		for scanner.Scan() {
-			rawLine := scanner.Text()
-			lastLine = strings.ReplaceAll(rawLine, "\x00", "")
-			
-			hasNewContent = true
+	for scanner.Scan() {
+		lastLine = strings.ReplaceAll(scanner.Text(), "\x00", "")
+		if time.Since(lastEmit) >= 100*time.Millisecond {
+			wails.EventsEmit(s.ctx, eventName, lastLine)
+			lastEmit = time.Now()
+			lastLine = ""
 		}
-	}()
+	}
 
-	for {
-		select {
-		case <-ticker.C:
-			if hasNewContent {
-				wails.EventsEmit(s.ctx, eventName, lastLine)
-				hasNewContent = false
-			}
-		case <-s.ctx.Done():
-			return
-		}
+	if lastLine != "" {
+		wails.EventsEmit(s.ctx, eventName, lastLine)
 	}
 }
