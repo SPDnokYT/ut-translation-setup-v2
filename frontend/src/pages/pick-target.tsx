@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react"
-import { FaFileArrowDown, FaFolderOpen, FaFile } from "react-icons/fa6"
+import {
+  FaChevronLeft,
+  FaFileArrowDown,
+  FaFolderOpen,
+  FaFile,
+} from "react-icons/fa6"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import {
@@ -34,17 +39,30 @@ import {
 import { Toaster } from "@/components/ui/sonner"
 import { useLocation } from "wouter"
 
+function formatSize(bytes: number): string {
+  const gb = bytes / 1024 ** 3
+  if (gb >= 1) {
+    return `${gb.toFixed(1).replace(".", ",")} ГБ`
+  }
+  const mb = Math.ceil(bytes / 1024 ** 2)
+  return `${mb} МБ`
+}
+
 export default function PickTargetPage() {
   const [, navigate] = useLocation()
   const [targetPath, setTargetPath] = useState<string>("")
   const [isDemo, setIsDemo] = useState<boolean>(false)
   const [isBackupChecked, setIsBackupChecked] = useState<boolean>(false)
+  const [isDebugChecked, setIsDebugChecked] = useState<boolean>(false)
+  const [canBackup, setCanBackup] = useState<boolean>(true)
+  const [fileSizeBytes, setFileSizeBytes] = useState<number>(0)
+  const [requiredInstallBytes, setRequiredInstallBytes] = useState<number>(0)
+  const [requiredBackupBytes, setRequiredBackupBytes] = useState<number>(0)
   const [isSpaceDialogOpen, setIsSpaceDialogOpen] = useState<boolean>(false)
   const [isValid, setIsValid] = useState<boolean>(false)
-  const [isCheckingSpace, setIsCheckingSpace] = useState<boolean>(false)
 
   async function handleInstallButton() {
-    SaveSettings(targetPath, isDemo, isBackupChecked)
+    await SaveSettings(targetPath, isDemo, isBackupChecked, isDebugChecked)
     navigate("/install")
   }
 
@@ -56,16 +74,27 @@ export default function PickTargetPage() {
     setTargetPath(path)
     setIsDemo(isDemo)
 
-    const hasSpace = await CheckFreeSpace(path)
+    const space = await CheckFreeSpace(path)
+    setFileSizeBytes(space.fileSizeBytes)
+    setRequiredInstallBytes(space.requiredInstallBytes)
+    setRequiredBackupBytes(space.requiredBackupBytes)
+    setCanBackup(space.canBackup)
 
-    if (!hasSpace) {
+    if (!space.canBackup) {
+      setIsBackupChecked(false)
+    }
+
+    if (!space.hasSpace) {
       setIsSpaceDialogOpen(true)
       setIsValid(false)
     } else {
       setIsValid(true)
       if (autoFound) {
-        toast.success("Установка найдена автоматически", {
-          description: "Обнаружена установка Until Then в Steam.",
+        toast.success("Установка найдена", {
+          id: "quick-find",
+          description: isDemo
+            ? "Демо-версия Until Then найдена в Steam."
+            : "Until Then найдена в Steam.",
           position: "top-center",
         })
       }
@@ -88,11 +117,18 @@ export default function PickTargetPage() {
   }
 
   async function handleRetrySpaceCheck() {
-    setIsCheckingSpace(true)
-    const hasSpace = await CheckFreeSpace(targetPath)
-    setIsCheckingSpace(false)
+    const space = await CheckFreeSpace(targetPath)
 
-    if (hasSpace) {
+    setFileSizeBytes(space.fileSizeBytes)
+    setRequiredInstallBytes(space.requiredInstallBytes)
+    setRequiredBackupBytes(space.requiredBackupBytes)
+    setCanBackup(space.canBackup)
+
+    if (!space.canBackup) {
+      setIsBackupChecked(false)
+    }
+
+    if (space.hasSpace) {
       setIsSpaceDialogOpen(false)
       setIsValid(true)
     } else {
@@ -106,6 +142,10 @@ export default function PickTargetPage() {
     setIsSpaceDialogOpen(false)
     setTargetPath("")
     setIsValid(false)
+    setIsBackupChecked(false)
+    setIsDebugChecked(false)
+    setFileSizeBytes(0)
+    setCanBackup(true)
   }
 
   useEffect(() => {
@@ -126,12 +166,23 @@ export default function PickTargetPage() {
   return (
     <>
       <Toaster />
+      <Button
+        variant="ghost"
+        size="icon"
+        onClick={() => navigate("/")}
+        aria-label="Назад"
+        className="fixed top-4 left-4 text-muted-foreground hover:cursor-pointer hover:text-foreground"
+      >
+        <FaChevronLeft />
+      </Button>
       <div className="mx-17 flex h-dvh flex-col justify-center select-none">
         <FieldGroup>
           <Field>
-            <FieldLabel>Установка игры</FieldLabel>
+            <FieldLabel className="mb-1 text-lg font-semibold">
+              Установка игры
+            </FieldLabel>
             <FieldDescription>
-              Выберите файл UntilThen.pck в папке с игрой
+              Выберите файл UntilThen.pck в папке с игрой.
             </FieldDescription>
             <ButtonGroup>
               <InputGroup>
@@ -162,31 +213,79 @@ export default function PickTargetPage() {
             <FieldDescription className="h-5">
               {isValid && (
                 <span className="font-medium text-emerald-500">
-                  Файл UntilThen.pck успешно проверен.
+                  Файл UntilThen.pck успешно проверен!
+                  {isDemo ? " Демо-версия." : ""}
                 </span>
               )}
             </FieldDescription>
           </Field>
 
-          <Field orientation="horizontal">
-            <Checkbox
-              checked={isBackupChecked}
-              onCheckedChange={(value: boolean) => setIsBackupChecked(value)}
-            />
-            <FieldContent>
-              <FieldTitle>Создать резервную копию</FieldTitle>
-              <FieldDescription className="w-3/5">
-                Сохраняет копию оригинального файла для восстановления стандартного языка (потребуется 2 ГБ дополнительного места).
-              </FieldDescription>
-            </FieldContent>
-          </Field>
+          <div className="flex flex-col gap-3.5">
+            <Field orientation="horizontal">
+              <Checkbox
+                checked={isBackupChecked}
+                disabled={!isValid || !canBackup}
+                onCheckedChange={(value: boolean) => setIsBackupChecked(value)}
+              />
+              <FieldContent>
+                <FieldTitle className="flex items-center gap-2">
+                  <span
+                    className={
+                      !isValid
+                        ? "opacity-50"
+                        : !canBackup
+                          ? "line-through opacity-50"
+                          : undefined
+                    }
+                  >
+                    Создать резервную копию
+                  </span>
+                  {isValid && !canBackup ? (
+                    <span className="text-xs font-normal text-muted-foreground">
+                      (Требуется {formatSize(requiredBackupBytes)} свободно)
+                    </span>
+                  ) : (
+                    fileSizeBytes > 0 && (
+                      <span
+                        className={`text-xs font-normal text-muted-foreground transition-opacity duration-100 ${
+                          isBackupChecked ? "opacity-100" : "opacity-0"
+                        }`}
+                      >
+                        (потребуется дополнительно {formatSize(fileSizeBytes)})
+                      </span>
+                    )
+                  )}
+                </FieldTitle>
+                <FieldDescription className="w-3/5">
+                  Сохраняет копию оригинального файла на случай, если вы
+                  захотите восстановить стандартный язык.
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+
+            <Field orientation="horizontal">
+              <Checkbox
+                checked={isDebugChecked}
+                disabled={!isValid}
+                onCheckedChange={(value: boolean) => setIsDebugChecked(value)}
+              />
+              <FieldContent>
+                <FieldTitle className={!isValid ? "opacity-50" : undefined}>
+                  Включить параметры отладки
+                </FieldTitle>
+                <FieldDescription className="w-3/5">
+                  Открывает доступ к инструментам разработчика в игре.
+                </FieldDescription>
+              </FieldContent>
+            </Field>
+          </div>
         </FieldGroup>
 
         <Button
           disabled={!isValid}
           onClick={handleInstallButton}
           size="lg"
-          className="mt-5 w-full hover:cursor-pointer"
+          className="mt-7 w-full hover:cursor-pointer"
         >
           <FaFileArrowDown />
           Начать установку
@@ -194,24 +293,25 @@ export default function PickTargetPage() {
 
         <AlertDialog
           open={isSpaceDialogOpen}
-          onOpenChange={setIsSpaceDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) handleCancelSpaceCheck()
+          }}
         >
-          <AlertDialogContent>
+          <AlertDialogContent onOverlayClick={handleCancelSpaceCheck}>
             <AlertDialogHeader>
               <AlertDialogTitle>Недостаточно места на диске</AlertDialogTitle>
               <AlertDialogDescription>
-                На выбранном диске нет необходимых <strong>5 ГБ</strong> свободного места. Освободите место и повторите попытку.
+                На диске, где установлена игра, нет необходимых{" "}
+                <strong>{formatSize(requiredInstallBytes)}</strong> свободного
+                места. Освободите место и повторите попытку.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
               <Button variant="outline" onClick={handleCancelSpaceCheck}>
                 Отмена
               </Button>
-              <Button
-                disabled={isCheckingSpace}
-                onClick={handleRetrySpaceCheck}
-              >
-                {isCheckingSpace ? "Проверка..." : "Повторить попытку"}
+              <Button onClick={handleRetrySpaceCheck}>
+                Повторить попытку
               </Button>
             </AlertDialogFooter>
           </AlertDialogContent>
