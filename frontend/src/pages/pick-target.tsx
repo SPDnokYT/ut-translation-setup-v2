@@ -242,7 +242,7 @@ export default function PickTargetPage() {
                   </span>
                   {isValid && !canBackup ? (
                     <span className="text-xs font-normal text-muted-foreground">
-                      (Требуется {formatSize(requiredBackupBytes)} свободно)
+                      (Необходимо ещё {formatSize(requiredBackupBytes)})
                     </span>
                   ) : (
                     fileSizeBytes > 0 && (
